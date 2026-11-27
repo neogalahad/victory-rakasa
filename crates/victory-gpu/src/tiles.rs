@@ -59,9 +59,49 @@ use crate::host::host;
 /// The card's tile: 64 KiB.
 const TILE: u64 = 64 << 10;
 
+/// Opt-in quality reduction, inspired by VIctory PRs #2146/#1272. Keep
+/// guest dimensions and subresource numbers intact; omit only physical tiles.
+pub(crate) fn mip_drop() -> u32 {
+    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        let drop = std::env::var("VICTORY_TEXTURE_MIP_DROP").ok()
+            .and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(3);
+        if drop > 0 {
+            tracing::info!(drop, "large sampled textures omit top mip tiles; GPU writes still receive all required tiles");
+        }
+        drop
+    })
+}
+
+pub(crate) fn sample_first(width: u64, height: u32, levels: u32, drop: u32) -> u32 {
+    if width < 1024 || height < 1024 || !width.is_power_of_two() || !height.is_power_of_two() {
+        return 0;
+    }
+    drop.min(3).min(levels.saturating_sub(2))
+}
+
 /// Tiles in one heap of the pool (64 MiB). The largest level given is a
 /// 4096x4096 one of one byte a texel: 256 tiles.
 const HEAP_TILES: u32 = 1024;
+
+// A 64 MiB heap can be pinned by one live 64 KiB tail. Smaller heaps let
+// unrelated textures return memory sooner without removing any live tiles.
+fn preferred_heap_tiles() -> u32 {
+    static TILES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TILES.get_or_init(|| {
+        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        let mb = std::env::var("VICTORY_TILE_HEAP_MB").ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|mb| matches!(mb, 4 | 8 | 16 | 32 | 64)).unwrap_or(default);
+        tracing::info!(mb, "texture tile heap granularity; larger levels still receive a full heap");
+        mb * 16
+    })
+}
+
+fn heap_capacity(count: u32, preferred: u32) -> u32 {
+    count.max(preferred).min(HEAP_TILES)
+}
+
 
 /// Since the start, or now: such textures alive; the bytes all their
 /// levels would take; the bytes of the tiles given to them; the bytes of
@@ -78,7 +118,7 @@ pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
+        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") && mip_drop() == 0 {
             return false;
         }
         let Some(host) = host() else {
@@ -130,6 +170,7 @@ pub(crate) fn given_total() -> u64 {
 /// order, no two touching.
 struct Heap {
     heap: ID3D12Heap,
+    capacity: u32,
     free: Vec<(u32, u32)>,
 }
 
@@ -160,8 +201,9 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
+            let capacity = heap_capacity(count, preferred_heap_tiles());
             let desc = D3D12_HEAP_DESC {
-                SizeInBytes: u64::from(HEAP_TILES) * TILE,
+                SizeInBytes: u64::from(capacity) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_DEFAULT,
                     ..Default::default()
@@ -177,9 +219,10 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             }
             let fresh = Heap {
                 heap: made?,
-                free: vec![(0, HEAP_TILES)],
+                capacity,
+                free: vec![(0, capacity)],
             };
-            STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            STATS[3].fetch_add(u64::from(capacity) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
@@ -229,10 +272,11 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
         }
     }
     h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
+    let capacity = h.capacity;
+    let all_free = h.free_tiles() == capacity;
     if all_free && pool.iter().flatten().count() > 1 {
         pool[index] = None;
-        STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+        STATS[3].fetch_sub(u64::from(capacity) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -257,6 +301,8 @@ pub(crate) struct Tiled {
     packed: u32,
     /// Levels in all.
     levels: u32,
+    /// Top sampled levels omitted by the quality setting, never GPU writes.
+    sample_first: u32,
     /// The bytes all its tiles would take.
     pub(crate) full: u64,
     given: Mutex<Given>,
@@ -320,6 +366,10 @@ impl Tiled {
             return None;
         }
         let full = u64::from(total) * TILE;
+        // SAFETY: a live resource. Reserved textures reaching here are 2D,
+        // single-layer, sampled title textures (resource::hosted).
+        let desc = unsafe { texture.GetDesc() };
+        let sample_first = sample_first(desc.Width, desc.Height, levels, mip_drop()).min(standard_levels);
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(full, Ordering::Relaxed);
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -332,6 +382,7 @@ impl Tiled {
             standard,
             packed: packed_tiles,
             levels,
+            sample_first,
             full,
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
@@ -371,7 +422,7 @@ impl Tiled {
         held: u32,
         room: bool,
     ) -> (bool, bool) {
-        let held = held & self.every_level();
+        let held = held & self.every_level() & (u32::MAX << self.sample_first);
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
@@ -1472,12 +1523,62 @@ void look() {
     }
 
     #[test]
+    fn tile_heaps_fit_large_levels_without_rounding_small_tails_to_64_mib() {
+        assert_eq!(heap_capacity(1, 256), 256);
+        assert_eq!(heap_capacity(256, 256), 256);
+        assert_eq!(heap_capacity(257, 256), 257);
+        assert_eq!(heap_capacity(1024, 256), 1024);
+        assert_eq!(heap_capacity(1, 1024), 1024);
+    }
+
+    #[test]
     fn floor_saturates_instead_of_wrapping() {
         assert_eq!(parse_floor(None), 1 << 20);
         assert_eq!(parse_floor(Some("0")), 64 << 10);
         assert_eq!(parse_floor(Some("2048")), 2048 << 10);
         assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
         assert_eq!(parse_floor(Some(&u64::MAX.to_string())), u64::MAX);
+    }
+
+    #[test]
+    fn quality_mips_preserve_small_and_non_power_of_two_textures() {
+        assert_eq!(sample_first(2048, 2048, 12, 1), 1);
+        assert_eq!(sample_first(1024, 1024, 11, 3), 3);
+        assert_eq!(sample_first(1024, 1024, 2, 3), 0);
+        assert_eq!(sample_first(1024, 1024, 3, 3), 1);
+        assert_eq!(sample_first(512, 512, 10, 2), 0);
+        assert_eq!(sample_first(1920, 1080, 11, 2), 0);
+        assert_eq!(sample_first(2048, 512, 12, 2), 0);
+        assert_eq!(sample_first(2048, 2048, 12, 0), 0);
+    }
+
+    #[test]
+    #[ignore = "D3D12 tiled resource readback: run explicitly"]
+    fn quality_mips_save_tiles_but_card_writes_restore_them() {
+        let mut rig = Rig::new().expect("a D3D12 tier-2 tiled-resource adapter is required");
+        rig.step = "quality mips: BC3/BC7 tile omission and GPU-write promotion";
+        for format in [DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC7_UNORM] {
+            let desc = Rig::desc(format, SIDE, LEVELS, true);
+            let (texture, mut tiled) = rig.reserved(&desc);
+            assert!(!tiled.standard.is_empty());
+            tiled.sample_first = 1;
+            let layout = rig.footprints(&desc);
+            let upload = rig.filled(&layout, |level| level as u8 + 1);
+            let (_, missing) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, tiled.every_level(), true);
+            assert!(!missing, "omitted levels must not be retried as missing");
+            assert_eq!(tiled.first_shown(), Some(1));
+            assert!(!tiled.has_tiles(0));
+            assert!(tiled.given_bytes() < tiled.full);
+            let read = rig.round_trip(&texture, &layout, Some(&upload));
+            assert!(all(&read[0], 0));
+            assert!(all(&read[1], 2));
+            tiled.card_wrote_on(&rig.queue, &rig.device, &texture, 1);
+            let read = rig.round_trip(&texture, &layout, Some(&upload));
+            assert!(all(&read[0], 1), "GPU-written top mip must have backing");
+            tiled.uploaded_on(&rig.queue, &rig.device, &texture, tiled.every_level(), false);
+            assert_eq!(tiled.first_shown(), Some(0), "sampling must retain GPU-written top mips");
+            rig.check("quality mip readback");
+        }
     }
 
     #[test]
@@ -1559,6 +1660,7 @@ void look() {
             standard: vec![HEAP_TILES + 1, 1],
             packed: 0,
             levels: 2,
+            sample_first: 0,
             full: TILE,
             given: Mutex::new(Given {
                 levels: vec![false, false],

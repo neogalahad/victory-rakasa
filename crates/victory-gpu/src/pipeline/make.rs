@@ -231,9 +231,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.graphics.is_none() && compute_waits() {
+            // A one-time compute write cannot be recovered by drawing the
+            // next frame again. OnceLock also waits for an existing worker.
+            p.make();
+        } else {
+            wait(p, crate::frame::current());
+        }
     }
     p.made.get()?.as_ref()
+}
+
+fn compute_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -596,7 +607,7 @@ mod tests {
 
         assert!(!super::super::library::wanted_early(&p.key));
         assert!(ready(&p).is_none());
-        assert!(p.made.get().is_none());
+        assert!(matches!(p.made.get(), Some(None)), "compute creation completes even beyond the frame budget");
         assert!(super::super::library::wanted_early(&p.key));
     }
 

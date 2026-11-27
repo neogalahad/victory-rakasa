@@ -1313,8 +1313,8 @@ pub(crate) fn log(frames: f64) {
     by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
     // All of them together, and by their first word: the forty lines below
     // are the heaviest only (100 of 226 ms waited in run 102), and what the
-    // commands do not account for is the layer's own lists (the card
-    // copies' passes, preludes) and the waits themselves.
+    // commands also include the layer's measured copy/hash/compare phases.
+    // CPU fence waits remain separate from GPU timestamp durations.
     if !by.is_empty() {
         let mut kinds: Vec<(String, u64, u64)> = Vec::new();
         for (what, (n, us, _)) in &by {

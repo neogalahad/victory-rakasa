@@ -18,6 +18,7 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -51,6 +52,7 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -67,6 +69,12 @@ fn has_growth_reserve(commit: u64, bake: bool) -> bool {
     // requires more headroom than reusing slices already committed inside the
     // staging pool.
     commit >= if bake { 256 * MIB } else { 1024 * MIB }
+}
+
+// Only speculative new upload blocks use this floor. Existing pool slices,
+// table-bound textures and one-shot material bakes remain eligible.
+fn has_physical_growth_reserve(physical: u64) -> bool {
+    physical >= 512 * MIB
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -87,7 +95,9 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    let commit = sample_commit(now);
+    has_growth_reserve(commit, bake)
+        && (bake || has_physical_growth_reserve(AVAILABLE_PHYSICAL.load(Ordering::Relaxed)))
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -175,6 +185,14 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn speculative_growth_reserves_physical_ram_even_when_commit_is_available() {
+        assert!(!has_physical_growth_reserve(310 * MIB));
+        assert!(!has_physical_growth_reserve(512 * MIB - 1));
+        assert!(has_physical_growth_reserve(512 * MIB));
+        assert!(has_physical_growth_reserve(4 * GIB));
     }
 
     #[test]

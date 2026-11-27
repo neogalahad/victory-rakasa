@@ -1150,6 +1150,20 @@ fn v_cvt_u16_and_i16_f16_saturate() {
 }
 
 #[test]
+fn sdwa_16bit_result_sign_extends_word_zero() {
+    for (unused, expected) in [(0u32, 0x0000ffffu32), (1, 0xffffffff), (2, 0x1234ffff)] {
+        let shader = build_valu_cs(&[
+            vop1(0x001, 0, vgpr(2)),
+            vop1(0x053, 0, 0xf9),
+            1 | (4 << 8) | (unused << 11) | (4 << 16),
+        ]);
+        run_cases(&shader, &[[0xbe00, 0x12345678, 0, 0]], |backend, _, _, got| {
+            assert_eq!(got, expected, "{backend}: dst_unused={unused}");
+        });
+    }
+}
+
+#[test]
 fn v_cvt_f16_u16_and_i16_widen_the_integer_first() {
     // v_mov_b32 v0, 0; v_cvt_f16_u16 / v_cvt_f16_i16 v0, v1 (VOP1 0x050 / 0x051).
     // Only integers f16 holds exactly: how the others round is the narrowing's
@@ -2390,4 +2404,52 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
             assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x mismatch");
         }
     }
+}
+
+/// `v_mad_legacy_f32` as RDNA 2 runs it: fused (`v_fma_legacy_f32`), with
+/// flushed subnormal sources and the legacy zero-factor rule.
+#[test]
+fn legacy_mad_fuses_its_product_and_flushes_its_sources() {
+    let mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let cases = [
+        // (1 + 2^-23) * (1 - 2^-23) - 1 is -2^-46 exactly: kept by one
+        // rounding, lost when the product is rounded before the add.
+        [0x3f80_0001, 0x3f7f_fffe, 0xbf80_0000, 0],
+        // A subnormal source flushes to zero: subnormal * 1.0 + 0.0 == 0.0.
+        [0x0000_0001, 0x3f80_0000, 0x0000_0000, 0],
+        // A flushed subnormal factor triggers the legacy zero-factor rule with +inf.
+        [0x0000_0001, 0x7f80_0000, 0x3f80_0000, 0],
+        // A zero factor gives a +0 product even with an infinite factor.
+        [0, 0x7f80_0000, 0x3f80_0000, 0],
+    ];
+    let want = [0xa880_0000u32, 0x0000_0000, 0x3f80_0000, 0x3f80_0000];
+    if Host::new(false).is_err() && Host::new(true).is_err() {
+        eprintln!("no SM 6.6 host or WARP device; skipped");
+        return;
+    }
+    run_cases(&mad, &cases, |backend, i, _, got| {
+        if backend == "warp" && i == 0 {
+            // WARP rounds the product before the add; hardware's single
+            // rounding is the reference for the fused form.
+            eprintln!("{backend}: fused rounding differs on WARP; skipped");
+            return;
+        }
+        assert_eq!(got, want[i], "{backend}: case {i}");
+    });
+}
+
+/// Cube face choice and its sc coordinate use flushed console operands.
+#[test]
+fn cubemap_coordinates_flush_subnormal_sources() {
+    let id = build_valu_cs(&vop3(0x144, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let cases = [[0x007f_ffff, 1, 2, 0], [0x3f80_0000, 0, 0, 0]];
+    run_cases(&id, &cases, |backend, i, _, got| {
+        let want = [4.0f32.to_bits(), 0];
+        assert_eq!(got, want[i], "{backend}: cube id {i}");
+    });
+    let sc = build_valu_cs(&vop3(0x145, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let cases = [[1, 0x3f80_0000, 0, 0], [0x007f_ffff, 0x3f80_0000, 0, 0]];
+    run_cases(&sc, &cases, |backend, i, _, got| {
+        assert_eq!(got, 0, "{backend}: cube sc {i}");
+    });
 }

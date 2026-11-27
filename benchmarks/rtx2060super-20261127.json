@@ -1,0 +1,61 @@
+{
+  "all_frame_samples": 55,
+  "scene_frame_samples": 40,
+  "scene_medians": {
+    "fps": 8.95,
+    "frame_ms": 111.45,
+    "prepare_ms": 42.65,
+    "buffer_ms": 18.0,
+    "buffer_MB": 63.25,
+    "texture_ms": 0.7,
+    "texture_MB": 60.25,
+    "GPU_ms": 58.9,
+    "back_ms": 10.1,
+    "back_MB": 15.5,
+    "draws": 3355.5,
+    "drops": 114.0,
+    "indirect_drops": 478.0
+  },
+  "normal_close": true,
+  "memory_samples": 30,
+  "memory_stats": {
+    "PrivateCommitMiB": {
+      "min": 122.0,
+      "max": 21249.2,
+      "median": 19147.7
+    },
+    "SystemAvailablePhysicalMiB": {
+      "min": 206.0,
+      "max": 9934.0,
+      "median": 2025.5
+    },
+    "GpuDedicatedMiB": {
+      "min": 14.7,
+      "max": 6949.9,
+      "median": 6823.7
+    },
+    "GpuSharedMiB": {
+      "min": 179.0,
+      "max": 5590.5,
+      "median": 4716.55
+    },
+    "AssetDiskReadMiBPerSec": {
+      "min": 0.0,
+      "max": 371.01,
+      "median": 1.21
+    },
+    "AssetDiskQueueLength": {
+      "min": 0.0,
+      "max": 23.0,
+      "median": 0.0
+    }
+  },
+  "hardware": {
+    "gpu": "NVIDIA RTX 2060 SUPER",
+    "dedicated_vram_GiB": 8,
+    "system_ram_GiB": 16,
+    "os": "Windows 11",
+    "asset_disk": "SATA SSD"
+  },
+  "latest_performance_package_benchmarked": false
+}

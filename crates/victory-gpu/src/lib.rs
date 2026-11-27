@@ -117,3 +117,10 @@ pub use watch::{
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+
+#[cfg(feature = "dlss")]
+mod dlss;
+#[cfg(windows)]
+mod stretch;
+
+mod launch;

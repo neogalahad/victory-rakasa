@@ -72,6 +72,16 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 
+# Keep a separate optimized CPU build so the known stable release remains
+# available. Cross-crate inlining helps descriptor/layout/copy hot paths.
+[profile.perf]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+
+[profile.dlss]
+inherits = "perf"
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
