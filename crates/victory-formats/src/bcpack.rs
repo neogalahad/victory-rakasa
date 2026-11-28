@@ -210,7 +210,7 @@ impl Tables {
             })
             .collect();
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|k| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -222,11 +222,17 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                if k == 0 {
+                    // The first entry has all 32 indices, without repeated widths.
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    // Later entries repeat the widths and hold only 31 indices.
+                    r.u16();
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -1704,6 +1710,7 @@ mod tests {
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
+        assert_eq!(t.bc7[0].1.ix[0], [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
             let anchor = 0..1 << (ix.bits[0] - 1);
             let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);

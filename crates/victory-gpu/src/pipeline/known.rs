@@ -31,6 +31,9 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[path = "known_index.rs"]
+mod index;
+
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
@@ -190,11 +193,7 @@ pub fn count(dir: &Path) -> usize {
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
-    let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
-    });
-    all
+    index::load(dir).recipes.iter().map(|r|r.key.iter().map(|b|format!("{b:02x}")).collect()).collect()
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -214,21 +213,52 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
+/// The translations and the host pipeline library of a run are in the cache
+/// folder `shaders`'s neighbours: what [`make`] makes from now on is stored in
+/// that library (`victory preload`), which the runs load at their start.
+pub fn use_library(shaders: PathBuf) {
+    super::library::use_pipeline_cache(shaders.with_file_name("pipelines"));
+    crate::shader_cache::use_shader_cache(shaders);
+}
+
+/// Writes the library [`use_library`] filled.
+pub fn keep_library() {
+    super::library::save(true);
+}
+
+/// Does not change warm-done identity: only a completion receipt uses this adapter identity.
+pub fn library_identity() -> String {
+    let mut hash=blake3::Hasher::new();hash.update(fingerprint().as_bytes());
+    hash.update(blake3::hash(include_bytes!("host.rs")).as_bytes());
+    hash.update(blake3::hash(include_bytes!("sampler_order.rs")).as_bytes());
+    hash.update(&[u8::from(std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0"))]);
+    if let Some(host)=crate::host::host() {
+        // SAFETY: a query on the live device; conservative across adapter/boot changes.
+        let id=unsafe {host.device.GetAdapterLuid()};
+        hash.update(&id.LowPart.to_le_bytes());hash.update(&id.HighPart.to_le_bytes());
+    }
+    for key in ["VICTORY_MESH_LAUNCH","VICTORY_LIBRARY_STATIC_SAMPLERS"] {
+        hash.update(key.as_bytes());hash.update(std::env::var(key).unwrap_or_default().as_bytes());
+    }
+    hash.finalize().to_hex().to_string()
+}
+pub fn library_usable() -> bool { super::library::usable_loaded() }
+pub fn keep_library_checked() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before=super::library::SAVE_SUCCEEDED.load(Relaxed);
+    super::library::save(true);
+    super::library::SAVE_SUCCEEDED.load(Relaxed)>before
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    let index=index::load(dir);
+    let places=&index.shaders;
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
-    let wanted: HashSet<usize> = which.iter().copied().collect();
-    let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
-            entries.insert(n, bytes.to_vec());
-        }
-    });
+    let Ok(mut recipes) = std::fs::File::open(dir.join(PIPELINES)) else { return };
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -237,13 +267,17 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         Some(bytes)
     };
     for n in which {
-        let Some(entry) = entries.get(n) else { continue };
+        let Some(recipe)=index.recipes.get(*n) else {continue};
+        if recipes.seek(SeekFrom::Start(recipe.at)).is_err() {continue;}
+        let mut entry=vec![0;recipe.len as usize];
+        if recipes.read_exact(&mut entry).is_err() || entry.get(..16)!=Some(recipe.key.as_slice()) {continue;}
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
+        let made = parse(&entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        super::trim_offline_shaders();
     }
 }
 

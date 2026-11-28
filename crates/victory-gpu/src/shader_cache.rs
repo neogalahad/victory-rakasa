@@ -56,6 +56,7 @@ fn build() -> [u8; 32] {
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
         bytes.extend_from_slice(&limit.to_le_bytes());
+        bytes.extend_from_slice(&victory_shader::emit::mesh_payload_bytes().to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a wave64 program:
@@ -67,6 +68,10 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            "VICTORY_LANE_SPLIT",
+            "VICTORY_WAVE_SCC",
+    "VICTORY_WATER_TILE_SLOTS",
+
             "VICTORY_F16_NEAREST",
             "VICTORY_FILTER_3D",
             "VICTORY_HELPER_OWN",

@@ -61,6 +61,9 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// An entry used to prepare a known burst of pipelines, identified once at interning.
+    #[cfg(windows)]
+    background_shader: bool,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -115,12 +118,43 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
+                background_shader: make::background_shader(stage, bytes),
+                #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
         })
         .clone()
+}
+
+/// Offline pipeline builders only: bound their process-local translation cache.
+/// Arcs held by a builder or pipeline are never evicted. Gameplay never calls this.
+#[cfg(windows)]
+fn trim_offline_shaders() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if KEPT[0].load(Relaxed) <= 256 && KEPT[1].load(Relaxed) + KEPT[3].load(Relaxed) <= 64 << 20 { return; }
+    let mut table = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = table.as_mut() else { return; };
+    let keys: Vec<_> = map.iter().filter(|(_, shader)| Arc::strong_count(shader) == 1).map(|(key, _)| *key).collect();
+    let mut removed = Vec::new();
+    for key in keys {
+        if map.len() <= 128 && KEPT[1].load(Relaxed) + KEPT[3].load(Relaxed) <= 32 << 20 { break; }
+        if let Some(shader) = map.remove(&key) {
+            KEPT[0].fetch_sub(1, Relaxed);
+            KEPT[1].fetch_sub(shader.container.len() as u64, Relaxed);
+            if let Some(Some(t)) = shader.translated.get() {
+                KEPT[2].fetch_sub(1, Relaxed);
+                KEPT[3].fetch_sub(t.host.dxil.len() as u64, Relaxed);
+            }
+            removed.push(shader);
+        }
+    }
+    drop(table);
+    if !removed.is_empty() {
+        tracing::debug!(shaders = removed.len(), "offline-only shader cache trimmed after completed pipeline jobs");
+    }
+    drop(removed);
 }
 
 /// A translated shader and the console resources its code reads.
@@ -770,6 +804,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod sampler_order;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -916,4 +952,19 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "isolated offline shader-cache lifetime test"]
+fn offline_trim_preserves_shader_arcs_in_use_by_other_builders() {
+    let held=shader("compute",b"rakasa pinned offline shader");
+    for i in 0..400u64 { drop(shader("compute",&i.to_le_bytes())); }
+    trim_offline_shaders();
+    let table=SHADERS.lock().unwrap();
+    let map=table.as_ref().unwrap();
+    assert!(map.len()<=128);
+    let key=*blake3::hash(b"rakasa pinned offline shader").as_bytes();
+    assert!(Arc::ptr_eq(&held,&map[&key]));
+    assert!(Arc::strong_count(&held)>=2);
 }

@@ -443,6 +443,8 @@ fn clamp_into(
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
+        #[cfg(feature = "diagnostics")]
+        list.mark_between(crate::host::between::CLAMP);
     }
     recorded
 }
@@ -604,6 +606,8 @@ pub(crate) fn open_batch(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    #[cfg(feature = "diagnostics")]
+    list.mark_between(crate::host::between::CLAMP);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -1194,6 +1198,39 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
     #[test]
     #[ignore]
     fn descriptors_written_under_readers() {
+        if std::env::var_os("VICTORY_DESCRIPTOR_RACE_WAY").is_some() {
+            return descriptor_publication(true);
+        }
+        // This intentionally violates descriptor lifetime rules. Each
+        // method gets its own device/process: removal is an observation,
+        // not a reason to allocate more objects on the removed device.
+        for way in ["view creation", "copies from a CPU heap"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["indirect::tests::descriptors_written_under_readers", "--exact", "--ignored", "--nocapture"])
+                .env("VICTORY_DESCRIPTOR_RACE_WAY", way)
+                .output()
+                .expect("descriptor race experiment process");
+            let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            print!("{text}");
+            if !output.status.success() {
+                assert!(
+                    text.contains("HRESULT(0x887A0005)") || text.contains("HRESULT(0x887A0006)") || text.contains("HRESULT(0x887A0007)"),
+                    "unexpected experiment failure: {:?}", output.status
+                );
+                println!("{way}: observed device removal from intentional descriptor mutation; this is not a safe-publication pass");
+            }
+        }
+    }
+
+    /// Positive control: publish between completed submissions, never
+    /// overwrite descriptor bytes while the GPU may read them.
+    #[test]
+    #[ignore = "D3D12 descriptor publication readback; run explicitly"]
+    fn descriptors_rewritten_after_readers_finish() {
+        descriptor_publication(false);
+    }
+
+    fn descriptor_publication(race: bool) {
         let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
             return;
         };
@@ -1336,6 +1373,16 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: a live heap.
         let table = unsafe { shown.GetGPUDescriptorHandleForHeapStart() };
         for way in ["view creation", "copies from a CPU heap", "one 32 byte store"] {
+            if let Ok(selected) = std::env::var("VICTORY_DESCRIPTOR_RACE_WAY")
+                && selected != way
+            {
+                continue;
+            }
+            // Raw stores into opaque driver descriptors are never a
+            // supported way to publish a descriptor in the positive control.
+            if !race && way.starts_with("one") {
+                continue;
+            }
             if way.starts_with("one") && !(same && step == 32) {
                 continue;
             }
@@ -1348,6 +1395,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 let device = gpu.device.clone();
                 let (stop, writes, textures, images) = (&stop, &writes, &textures, &images);
                 scope.spawn(move || {
+                    if !race { return; }
                     let mut k = 0usize;
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         for slot in 0..2 {
@@ -1372,7 +1420,24 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 });
                 let started = std::time::Instant::now();
                 let mut odd = 0u32;
+                let mut publications = 0usize;
                 while started.elapsed().as_secs() < seconds {
+                    if !race {
+                        // submit_and_wait below retires all readers before
+                        // the next iteration publishes a different view.
+                        for slot in 0..2 {
+                            let which = (publications + slot) & 1;
+                            unsafe {
+                                if way.starts_with("view") {
+                                    gpu.device.CreateShaderResourceView(&textures[which], None, at(to, slot));
+                                } else {
+                                    gpu.device.CopyDescriptorsSimple(1, at(to, slot), at(from, which), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                                }
+                            }
+                        }
+                        publications += 1;
+                        writes.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // SAFETY: our open list, live objects.
                     unsafe {
                         gpu.list.SetDescriptorHeaps(&[Some(shown.clone())]);
@@ -1386,12 +1451,22 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                             odd += 1;
                         }
                     }
-                    gpu.submit_and_wait();
+                    // Stop the writer on unwinding too, so a device error
+                    // cannot leave scoped threads running forever.
+                    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.submit_and_wait()));
+                    if let Err(error) = submitted {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        std::panic::resume_unwind(error);
+                    }
                 }
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             });
             // SAFETY: the mapping, the card is done.
             let found: Vec<u32> = (0..11).map(|i| unsafe { out_ptr.cast::<u32>().add(i).read_volatile() }).collect();
+            if !race {
+                assert!(found[0] > 0 && found[1] > 0, "both published textures must have readers");
+                assert_eq!(&found[2..5], &[0, 0, 0], "completed-reader publication must preserve size/texel pairs");
+            }
             println!(
                 "{way}: {} writes; groups that saw the small texture {}, the large {}; no size of the two {}, the small size with another texel {}, the large size with another texel {}; the last such: {}x{} texel {}",
                 writes.load(std::sync::atomic::Ordering::Relaxed),
@@ -2697,7 +2772,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             sig.unwrap()
         };
-        // Three records of 65,535 x 16 groups: about half the budget each.
+        // Three records of 32,768 x 32 groups: exactly half the budget each.
+        // The first two fill it even when REST=0 preserves unused budget.
         let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
             return;
         };
@@ -2710,7 +2786,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
         unsafe {
             for i in 0..3 {
-                let words = [65535u32, 16, 1];
+                let words = [32768u32, 32, 1];
                 std::ptr::copy_nonoverlapping(
                     words.as_ptr().cast::<u8>(),
                     big_ptr.add(i * STRIDE as usize),
@@ -3193,7 +3269,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            // With REST=0 an oversized job is refused without charging
+            // its cost, leaving the remainder available to later jobs.
+            let expected = if times > 2 && rest() == 0 { 0 } else { BUDGET.min((1 << 26) * times * records as u32) };
+            assert_eq!(spent, expected, "{times} times {records}");
         }
     }
 

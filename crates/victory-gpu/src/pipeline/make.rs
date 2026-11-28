@@ -36,6 +36,8 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Taken by a worker from the resolves' own line ([`Queue::resolves`]).
+    as_resolve: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -46,9 +48,23 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    ped_skinning_warmup: Option<bool>,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// A per-material ray-tracing resolve (`*:CS_RaytracingResolve`): while it
+    /// is being made its dispatches are dropped at once, never waited for.
+    /// There are about a thousand of these programs and the card's driver
+    /// takes seconds for one. Run 403 (ray tracing on): for the 3 minutes some
+    /// were being made, the threads that translate the title's lists slept the
+    /// frame's wait budget on them and dropped the dispatch anyway: 279 ms a
+    /// frame (20 readings) against 54 ms (5 readings) once none was being
+    /// made, at the same 3,000-4,000 draws.
+    no_wait: bool,
 }
+
+/// Dispatches dropped because their resolve was still being made
+/// ([`Pending::no_wait`]), since the start.
+static NOT_WAITED: AtomicU64 = AtomicU64::new(0);
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
@@ -75,7 +91,7 @@ fn leave_out() -> &'static [String] {
 }
 
 /// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
+/// and `_Tiled_LocalLights`, the title 1.0.2.1): programs of one 64-lane wave a group, which a
 /// host of 32-lane waves gets in the wave-wide form only (`victory_shader::emit`, 4 and 7
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
@@ -113,13 +129,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("shades ray-tracing hits without BVH, left out");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
-    let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
-            return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
-        }
-        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
-    });
+    let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
@@ -142,6 +152,66 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     })
 }
 
+fn early_scene_passes() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_EARLY_SCENE_PASSES").is_none_or(|v| v != "0"))
+}
+
+/// Select work from its declared entry point once per interned shader.
+pub(super) fn background_shader(stage: &str, bytes: &[u8]) -> bool {
+    let entry = || victory_shader::Container::parse(bytes).ok().and_then(|c| c.entry_function_name());
+    match stage {
+        // The 64 regular weathering permutations were created four minutes
+        // before one burst of first use. The special-feature companions differ.
+        "pixel" => {
+            static ENABLED: OnceLock<bool> = OnceLock::new();
+            *ENABLED.get_or_init(|| std::env::var_os("VICTORY_EARLY_WEATHERING").is_none_or(|v| v != "0"))
+                && entry().is_some_and(|name| name.starts_with("PS_TiledWeathering_WEATHERING_TILETYPE_ID_"))
+        }
+        // Eight binaries share this exact constraint-solver entry. Six were
+        // used across the matched cold and warm captures; two waited over
+        // 400 ms in run 194620.
+        "compute" => early_scene_passes() && entry() == Some("CS_SolvePerVertConstraint_de9d2ad2_Wrapped"),
+        _ => false,
+    }
+}
+
+/// Title 1.0.2.1 opening character pipeline keys (compute shader hashes).
+/// Both cold runs prepared the original three but showed missing heads.
+/// In particular the standard variants, blendshape velocities, and second
+/// LOD output first bound seconds before compilation finished, while the
+/// full-cache replay had the head. The general workers can start these as
+/// they are created during loading, without waiting on a dispatch.
+const CHARACTER_COMPUTE: &[&str] = &[
+    // CS_PedStandardSkinning_0 through _11. _9 already uses the screen
+    // worker policy in scene_input and keeps that policy under either arm.
+    "3a79195f06d3ed85", "12eae112b559091c", "2bba29bbd7c019bc", "a1d865bdfb3559eb",
+    "9e574a1f1ca33f54", "24f989b98dcb03f0", "a97f7e8b86eb064f", "fb332f777bae57fb",
+    "512416d975ace48b", "af2fa61072fabb44", "36e010b53acffd77",
+    "53af89c0e1dccd2a", // CS_PosOnlyLodSkinning
+    "c0105b973dae7e43", // CS_PosOnlyLodSkinningSecmo
+    "61e54e90adccaf6a", // CS_ComputeBlendshapeMappings
+    "90a0692af4320129", // CSComputeSkinningPedBlendShapesVelocity
+    "82a2ad6d07417d36", // CSComputeSkinningPedBlendShapesSecMotionVelocity
+    "dd24ff46af3ae6ee", // CSComputeSkinningPedVelocity
+    "904e7a51e3fab26c", // CSComputeSkinningPedSecMotionVelocity
+    "e06a21f3cea46973", // CSComputeSkinningSlodPed
+    "3cf39f4495b908d0", // CSComputeSkinningDefaultVelocity
+    "4518151afe8c6c09", // CSComputeSkinningSecMotionVelocity
+    "9f017d9011377efa", // CS_BatchCullPreSkinnedMeshlets
+    "0452fc2d2e2fc4c3", // CS_BatchCullPreSkinnedMeshlets_Prev
+];
+
+/// Explicit 0 retains the demand-only control and first-request measurements.
+fn ped_skinning_warmup(shaders: &[Arc<Shader>]) -> Option<bool> {
+    let [shader] = shaders else { return None };
+    if shader.stage != "compute" || !CHARACTER_COMPUTE.contains(&shader.hash.as_str()) {
+        return None;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    Some(*ENABLED.get_or_init(|| std::env::var_os("VICTORY_EARLY_PED_SKINNING").is_none_or(|v| v != "0")))
+}
+
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
 unsafe impl Send for Pending {}
@@ -156,22 +226,70 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let ped_skinning_warmup = ped_skinning_warmup(&shaders);
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let no_wait = named(&shaders, b"CS_RaytracingResolve");
         Pending {
             screen,
             scene_input,
+            ped_skinning_warmup,
             left_out,
+            no_wait,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            as_resolve: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+        }
+    }
+
+    fn background_pass(&self) -> bool {
+        match self.shaders.as_slice() {
+            [vs, ps] if vs.stage == "vertex" => ps.background_shader,
+            [cs] if cs.stage == "compute" => cs.background_shader,
+            [ms, ps] if ms.stage == "mesh" && ps.stage == "pixel" => {
+                // The similarly named alpha materials span 118 full states.
+                // Limit lookahead to exact states with repeated cold delays
+                // and a directly timed wait in run 194620.
+                if matches!(self.key.as_str(),
+                    "a970306fe5f75ef8a1369e4991e7d065"
+                    | "a35f26ef6ab0d21a82b8a2e03a8a9fc2"
+                    | "14fe98f74559cdc392a85e195b3682f6"
+                    | "6278c61172dbb364c62c2a6f4b4b3f77" // instanced alpha clip
+                ) {
+                    return early_scene_passes();
+                }
+                // Two 500 ms first-use timeouts in run 191338. The alpha
+                // transmission state also timed out in 190306. The deferred
+                // pair has two states differing only in the stencil write mask;
+                // its last saved list predates the request, so prepare both.
+                static ENABLED: OnceLock<bool> = OnceLock::new();
+                matches!(self.key.as_str(),
+                    "f84ebae801a64b46bedcb5a8b520f8e8" // PS_PedAlphaTransmission
+                    | "0094aaa5f93ab77a4530978fc6193664" // PS_DeferredPedTexturedNC, mask ff
+                    | "7db39ad51d3f5708dfaddfd55aacc030" // same shader pair, mask 4f
+                ) && *ENABLED.get_or_init(|| {
+                    std::env::var_os("VICTORY_EARLY_PED_MATERIALS").is_none_or(|v| v != "0")
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn creation_priority(&self) -> Option<u8> {
+        if self.left_out.is_some() || self.shaders.is_empty() {
+            None
+        } else if self.scene_input || self.ped_skinning_warmup == Some(true) {
+            Some(REQUESTED)
+        } else {
+            (self.background_pass() || super::library::wanted_early(&self.key)).then_some(EARLY)
         }
     }
 
@@ -289,9 +407,28 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.no_wait {
+            let n = NOT_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    being_made = WAITING.load(Ordering::Relaxed),
+                    "ray-tracing resolves dropped while their pipeline is being made, not waited for"
+                );
+            }
+        } else if p.graphics.is_none() && compute_waits() {
+            p.make();
+
+        } else {
+            wait(p, crate::frame::current());
+        }
     }
     p.made.get()?.as_ref()
+}
+
+fn compute_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -308,12 +445,14 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if p.left_out.is_some() {
-        return;
-    }
-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+    if let Some(priority) = p.creation_priority() {
+        // If a worker could not start, leave this speculative compile for
+        // normal first use instead of doing it on the title's loading thread.
+        if (p.ped_skinning_warmup == Some(true) || p.background_pass()) && !workers() {
+            return;
+        }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, if p.scene_input { REQUESTED } else { EARLY });
+        start(p, priority);
     }
 }
 
@@ -367,7 +506,27 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    let waited = elapsed.min(left);
+    if waited >= Duration::from_millis(50) {
+        // Which pipeline a frame's wait went on, in every build.
+        static LONG: AtomicU64 = AtomicU64::new(0);
+        static LONG_MS: AtomicU64 = AtomicU64::new(0);
+        let ms = waited.as_millis() as u64;
+        let all_ms = LONG_MS.fetch_add(ms, Ordering::Relaxed) + ms;
+        let n = LONG.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() || n.is_multiple_of(64) {
+            tracing::info!(
+                n,
+                all_ms,
+                ms,
+                made = p.made.get().is_some(),
+                being_made = WAITING.load(Ordering::Relaxed),
+                shaders = ?p.shaders,
+                "a host pipeline was waited for 50 ms or more"
+            );
+        }
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -418,6 +577,16 @@ fn slow_limit() -> usize {
     })
 }
 
+/// How many workers may make ray-tracing resolves at once: all but a quarter
+/// of them, which stay free for the pipelines draws ask for.
+fn resolve_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
+        (workers - workers / 4).max(1)
+    })
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -427,7 +596,18 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    /// The opening character programs, FIFO ahead of other general
+    /// work, without consuming the screen workers or their longer budget.
+    skinning: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Requested per-material ray-tracing resolves ([`Pending::no_wait`]), and
+    /// how many are being made ([`resolve_limit`]). They are hundreds at once
+    /// and take seconds each: in the one line of requested pipelines every
+    /// other pipeline a draw asked for stood behind them, and the frame's wait
+    /// budget went on that one each frame (run 405: 300 ms frames with the
+    /// resolves not waited for, 90 to 530 draws a frame dropped).
+    resolves: VecDeque<Arc<Pending>>,
+    resolves_now: usize,
 }
 
 impl Queue {
@@ -437,14 +617,22 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            skinning: VecDeque::new(),
             requested: VecDeque::new(),
+            resolves: VecDeque::new(),
+            resolves_now: 0,
         }
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        // Use capped background workers for the measured materials while
+        // their compilation is still speculative. A draw
+        // promotes it to the usual demand queue.
+        let slow = priority == EARLY && slow_limit() != usize::MAX
+            && (p.background_pass() || super::library::slow(&p.key));
+        self.push_as(p, priority, slow)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -455,6 +643,10 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && p.no_wait {
+            self.resolves.push_back(p.clone());
+        } else if priority == REQUESTED && p.ped_skinning_warmup == Some(true) {
+            self.skinning.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
@@ -472,7 +664,17 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self.skinning.pop_front().or_else(|| self.requested.pop_front());
+            if p.is_none() && self.resolves_now < resolve_limit() {
+                p = self.resolves.pop_front();
+                if let Some(p) = &p {
+                    p.as_resolve.store(true, Ordering::Relaxed);
+                    self.resolves_now += 1;
+                }
+            }
+            if p.is_none() {
+                p = unclaimed(&mut self.early);
+            }
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -578,6 +780,11 @@ fn workers() -> bool {
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
                         }
+                        if p.as_resolve.load(Ordering::Relaxed) {
+                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            queue.resolves_now -= 1;
+                            AVAILABLE.notify_all();
+                        }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -616,6 +823,262 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pipeline(stage: &'static str, hash: &str) -> Pending {
+        Pending::new(
+            vec![Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                ambient: None,
+                background_shader: false,
+                translated: OnceLock::new(),
+            })],
+            None,
+        )
+    }
+
+    #[test]
+    fn background_shaders_use_the_declared_psv_entry_and_stage() {
+        // PSV3 with one resource record and three names. The title container
+        // has the same layout; no shader compiler or D3D device is needed.
+        let plain = b"PS_TiledWeathering_WEATHERING_TILETYPE_ID_DEFAULT_22222222_Wrapped";
+        let special = b"PS_TiledWeathering_SpecialFeaturesEnabled_WEATHERING_TILETYPE_ID_DEFAULT_11111111_Wrapped";
+        let mut table = vec![0];
+        table.extend_from_slice(special);
+        table.push(0);
+        let offset = table.len() as u32;
+        table.extend_from_slice(plain);
+        table.push(0);
+        let solver_offset = table.len() as u32;
+        table.extend_from_slice(b"CS_SolvePerVertConstraint_de9d2ad2_Wrapped\0");
+        table.resize(table.len().next_multiple_of(4), 0);
+        let mut psv = 52u32.to_le_bytes().to_vec();
+        psv.resize(56, 0);
+        psv[52..56].copy_from_slice(&offset.to_le_bytes());
+        psv.extend_from_slice(&1u32.to_le_bytes());
+        psv.extend_from_slice(&16u32.to_le_bytes());
+        psv.extend_from_slice(&[0; 16]);
+        psv.extend_from_slice(&(table.len() as u32).to_le_bytes());
+        psv.extend_from_slice(&table);
+
+        let mut bytes = vec![0u8; 36];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[24..28].copy_from_slice(&((44 + psv.len()) as u32).to_le_bytes());
+        bytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+        bytes[32..36].copy_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"PSV0");
+        bytes.extend_from_slice(&(psv.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&psv);
+        let enabled = std::env::var_os("VICTORY_EARLY_WEATHERING").is_none_or(|v| v != "0");
+        assert_eq!(background_shader("pixel", &bytes), enabled);
+        assert!(!background_shader("compute", &bytes));
+        bytes[96..100].copy_from_slice(&solver_offset.to_le_bytes());
+        assert_eq!(background_shader("compute", &bytes), early_scene_passes());
+        assert!(!background_shader("pixel", &bytes));
+        bytes[96..100].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!background_shader("pixel", &bytes));
+        bytes[96..100].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!background_shader("pixel", &bytes));
+        assert!(!background_shader("pixel", &bytes[..bytes.len() - 1]));
+    }
+
+    #[test]
+    fn ped_material_prewarm_uses_only_the_measured_mesh_states() {
+        let enabled = std::env::var_os("VICTORY_EARLY_PED_MATERIALS").is_none_or(|v| v != "0");
+        let ms = pipeline("mesh", "character-mesh").shaders.remove(0);
+        let ps = pipeline("pixel", "character-pixel").shaders.remove(0);
+        let mut material = Pending::new(vec![ms, ps], None);
+        for key in [
+            "f84ebae801a64b46bedcb5a8b520f8e8",
+            "0094aaa5f93ab77a4530978fc6193664",
+            "7db39ad51d3f5708dfaddfd55aacc030",
+        ] {
+            material.key = key.to_owned();
+            assert_eq!(material.background_pass(), enabled);
+            assert_eq!(material.creation_priority(), enabled.then_some(EARLY));
+        }
+        // Same alpha-transmission shaders with a different depth state.
+        material.key = "09dcd86e30af1f10e42a97d301081da8".to_owned();
+        assert!(!material.background_pass());
+        assert_eq!(material.creation_priority(), None);
+    }
+
+    #[test]
+    fn measured_scene_passes_use_background_priority() {
+        let ms = pipeline("mesh", "scene-mesh").shaders.remove(0);
+        let ps = pipeline("pixel", "scene-pixel").shaders.remove(0);
+        let mut p = Pending::new(vec![ms, ps], None);
+        for key in [
+            "a970306fe5f75ef8a1369e4991e7d065",
+            "a35f26ef6ab0d21a82b8a2e03a8a9fc2",
+            "14fe98f74559cdc392a85e195b3682f6",
+            "6278c61172dbb364c62c2a6f4b4b3f77",
+        ] {
+            p.key = key.to_owned();
+            assert_eq!(p.creation_priority(), early_scene_passes().then_some(EARLY));
+        }
+        // Other graphics state for the same instanced alpha-clip pair.
+        p.key = "d5867e8d96445a341ddb4d31fec07fef".to_owned();
+        assert_eq!(p.creation_priority(), None);
+
+        let mut solver = pipeline("compute", "vertex-constraint-solver");
+        Arc::get_mut(&mut solver.shaders[0]).unwrap().background_shader = true;
+        assert_eq!(solver.creation_priority(), Some(EARLY));
+        assert!(!solver.screen);
+        assert!(!solver.no_wait);
+    }
+
+    #[test]
+    fn weathering_waits_in_the_background_and_promotes_on_demand() {
+        let vs = pipeline("vertex", "weather-vs").shaders.remove(0);
+        let mut ps = pipeline("pixel", "weather-ps").shaders.remove(0);
+        Arc::get_mut(&mut ps).unwrap().background_shader = true;
+        let tile = Arc::new(Pending::new(vec![vs, ps], None));
+        assert_eq!(tile.creation_priority(), Some(EARLY));
+        let ordinary = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&tile, EARLY), Some(true));
+        assert_eq!(queue.push(&ordinary, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 0).unwrap(), &ordinary));
+        assert!(queue.pop(true, 0).is_none());
+        if slow_limit() != usize::MAX {
+            assert!(queue.pop(false, 0).is_none());
+        }
+        assert_eq!(queue.push(&tile, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &tile));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn early_skinning_uses_only_the_observed_compute_producers() {
+        let mode = std::env::var_os("VICTORY_EARLY_PED_SKINNING").is_none_or(|v| v != "0");
+        for hash in CHARACTER_COMPUTE {
+            let p = pipeline("compute", hash);
+            assert_eq!(p.ped_skinning_warmup, Some(mode));
+            assert!(!p.screen);
+            assert!(!p.no_wait);
+        }
+        for p in [
+            pipeline("compute", "75bd00da58a1615c"), // CSComputeSkinningUmWindVelocity
+            pipeline("compute", "87bf9e3f2bf2f052"), // paraboloid shadow cull
+            pipeline("vertex", "3a79195f06d3ed85"),
+        ] {
+            assert_eq!(p.ped_skinning_warmup, None);
+            assert!(!p.scene_input);
+        }
+    }
+
+    /// The standard and motion passes first requested in the cell must all
+    /// be selectable before any dispatch, with no learned pipeline history.
+    #[test]
+    fn cold_character_chain_is_admitted_at_creation() {
+        let mode = std::env::var_os("VICTORY_EARLY_PED_SKINNING").is_none_or(|v| v != "0");
+        let mut queue = Queue::new();
+        let ordinary = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&ordinary, REQUESTED), Some(true));
+        // Both cold captures first bound these programs tens of seconds before completion.
+        let group = ["24f989b98dcb03f0", "36e010b53acffd77", "82a2ad6d07417d36", "904e7a51e3fab26c"]
+            .map(|hash| Arc::new(pipeline("compute", hash)));
+        for p in &group {
+            assert!(!p.used.load(Ordering::Relaxed));
+            if mode {
+                assert_eq!(p.creation_priority(), Some(REQUESTED));
+                assert_eq!(queue.push(p, REQUESTED), Some(true));
+            } else {
+                assert_eq!(p.creation_priority(), None);
+            }
+        }
+        if mode {
+            assert!(queue.pop(true, 1).is_none());
+            for expected in &group {
+                assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), expected));
+                assert_eq!(queue.push(expected, REQUESTED), None);
+            }
+        }
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &ordinary));
+        assert!(queue.pop(false, 1).is_none());
+        let screen = pipeline("compute", "ebe4e53f031f5249"); // standard variant 9
+        assert!(screen.scene_input && screen.screen);
+        assert_eq!(screen.creation_priority(), Some(REQUESTED));
+    }
+
+    #[test]
+    fn cold_skinning_is_claimed_before_demand_without_taking_a_screen_worker() {
+        let mut producer = pipeline("compute", "3a79195f06d3ed85");
+        // A private key keeps this cold in the shared in-memory library
+        // even if another test has drawn with the same shader.
+        producer.key = "cold-skinning-first-demand".into();
+        producer.ped_skinning_warmup = Some(false);
+        assert_eq!(producer.creation_priority(), None);
+        producer.ped_skinning_warmup = Some(true);
+        let priority = producer.creation_priority().unwrap();
+
+        let mut queue = Queue::new();
+        let world = Arc::new(Pending::new(Vec::new(), None));
+        let mut resolve = Pending::new(Vec::new(), None);
+        resolve.no_wait = true;
+        let resolve = Arc::new(resolve);
+        let producer = Arc::new(producer);
+        assert_eq!(queue.push(&resolve, REQUESTED), Some(true));
+        assert_eq!(queue.push(&world, REQUESTED), Some(true));
+        assert_eq!(queue.push(&producer, priority), Some(true));
+        assert!(queue.pop(true, 1).is_none());
+
+        // The general worker owns the shader bytes even if the title drops
+        // its reference. A cached translation refusal needs no D3D device.
+        assert!(producer.shaders[0].translated.set(None).is_ok());
+        let title = Arc::downgrade(&producer);
+        drop(producer);
+        let job = queue.pop(false, 1).unwrap();
+        let producer = title.upgrade().unwrap();
+        assert!(Arc::ptr_eq(&job, &producer));
+        job.make();
+        assert!(!producer.used.load(Ordering::Relaxed));
+        assert!(matches!(producer.made.get(), Some(None)));
+        assert!(ready(&producer).is_none());
+        assert!(producer.used.load(Ordering::Relaxed));
+        assert_eq!(queue.push(&producer, REQUESTED), None);
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &resolve));
+        assert!(resolve.as_resolve.load(Ordering::Relaxed));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// Offline fixture for the guest CreateComputePipelineState path. Supply
+    /// the three original <hash>.dxbc containers in VICTORY_TEST_SKINNING_DIR.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires the three title shaders and VICTORY_D3D12_WARP=1"]
+    fn warp_prepares_skinning_before_first_request() {
+        use super::super::{Bytecode, ComputeHead, PIPELINE_IIDS, create_compute, host_pipeline, pipeline, release};
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        assert!(std::env::var_os("VICTORY_D3D12_ADAPTER_LUID").is_none());
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_TEST_SKINNING_DIR").unwrap());
+        for hash in ["3a79195f06d3ed85", "a1d865bdfb3559eb", "53af89c0e1dccd2a"] {
+            let bytes = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
+            let desc = ComputeHead {
+                root: std::ptr::null(),
+                stage: Bytecode { code: bytes.as_ptr(), size: bytes.len() },
+            };
+            let mut title = std::ptr::null();
+            assert_eq!(create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut title), 0);
+            drop(bytes);
+            let p = &pipeline(title).host;
+            assert_eq!(hashes(p), hash);
+            assert_eq!(p.ped_skinning_warmup, Some(true));
+            // Give the real worker headroom without making the first dispatch
+            // queue or wait for anything. Use its completion signal as a barrier.
+            let (lock, done) = &DONE;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = done.wait_timeout_while(guard, Duration::from_secs(30), |_| p.made.get().is_none()).unwrap();
+            drop(guard);
+            assert!(!p.used.load(Ordering::Relaxed));
+            assert!(matches!(p.made.get(), Some(Some(_))), "{hash} missing before first use");
+            assert!(host_pipeline(title).unwrap().compute);
+            assert_eq!(release(title), 0);
+        }
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
@@ -676,7 +1139,7 @@ mod tests {
 
         assert!(!super::super::library::wanted_early(&p.key));
         assert!(ready(&p).is_none());
-        assert!(p.made.get().is_none());
+        assert!(matches!(p.made.get(), Some(None)), "compute creation completes even beyond the frame budget");
         assert!(super::super::library::wanted_early(&p.key));
     }
 

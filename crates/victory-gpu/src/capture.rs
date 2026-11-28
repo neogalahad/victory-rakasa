@@ -19,6 +19,7 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
+    if color_on() { return color_frame(n); }
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let named = LIST
         .get_or_init(|| {
@@ -47,7 +48,136 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || keyed(n) || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// With a capture folder: F9 pressed makes one coming frame a listed one (saved with its
+/// passes when `VICTORY_DUMP_TARGETS` is set), once per press. For a fault that only shows
+/// where the player has walked to: no list of frame numbers can name that moment ahead.
+/// The key is looked at once per presented frame.
+#[cfg(feature = "diagnostics")]
+fn keyed(n: u64) -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LOOKED: AtomicU64 = AtomicU64::new(u64::MAX);
+    static HELD: AtomicBool = AtomicBool::new(false);
+    if folder().is_none() {
+        return false;
+    }
+    let now = crate::queue::presented();
+    if LOOKED.swap(now, Relaxed) != now {
+        // SAFETY: a plain query of a key's state (0x78: F9).
+        let down = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x78) } < 0;
+        if !down {
+            HELD.store(false, Relaxed);
+        } else if !HELD.swap(true, Relaxed) {
+            FRAME.store(now + 3, Relaxed);
+            tracing::info!(frame = now + 3, "F9: this frame is saved with its passes (VICTORY_CAPTURE)");
+        }
+    }
+    n == FRAME.load(Relaxed)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn keyed(_: u64) -> bool {
+    false
+}
+
+fn color_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_COLOR_TRACE"))
+}
+
+/// A changed trigger selects a future frame so every stage can see it.
+fn color_frame(frame: u64) -> bool {
+    static ARM: std::sync::Mutex<(u64, String, u64)> = std::sync::Mutex::new((u64::MAX, String::new(), u64::MAX));
+    let mut arm = ARM.lock().unwrap_or_else(|e| e.into_inner());
+    if arm.0 != frame {
+        arm.0 = frame;
+        if let Some(folder) = folder()
+            && let Ok(token) = std::fs::read_to_string(folder.join("color-trigger.txt"))
+            && token != arm.1
+        {
+            arm.1 = token;
+            arm.2 = frame.saturating_add(2);
+            tracing::info!(frame = arm.2, "color trace armed for a future frame");
+        }
+    }
+    arm.2 == frame
+}
+
+pub(crate) fn color_selected(pipeline: &str) -> bool {
+    color_on() && ["df11dcd012cd7382", "7c649c422f6208e4", "43b4c00d725ac9c7", "4f4ec7b16673362f"]
+        .iter().any(|hash| pipeline.contains(hash))
+        && color_frame(crate::queue::presented() + 1)
+}
+
+/// A readback copied directly at a pass boundary, not at the frame's end.
+pub(crate) struct ColorStage {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    name: String,
+    saved: std::sync::atomic::AtomicBool,
+}
+
+pub(crate) fn color_stage(owner: &crate::host::HostList, texture: &ID3D12Resource, state: u32, label: &str) -> Option<ColorStage> {
+    let frame = crate::queue::presented() + 1;
+    if !color_on() || !color_frame(frame) { return None; }
+    record_color_stage(owner, texture, state, label, frame)
+}
+
+fn record_color_stage(owner: &crate::host::HostList, texture: &ID3D12Resource, state: u32, label: &str, frame: u64) -> Option<ColorStage> {
+    let host = crate::host::host()?;
+    // SAFETY: a live texture kept by its host list.
+    let d = unsafe { texture.GetDesc() };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1
+        || !matches!(d.Format.0, 2 | 9..=10 | 23..=32 | 41 | 87 | 90..=91) { return None; }
+    let element = match d.Format.0 { 2 => 16, 9..=10 => 8, _ => 4 };
+    let bytes = (d.Width.checked_mul(element)?.next_multiple_of(256)).checked_mul(u64::from(d.Height))?;
+    static BUDGET: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+    let mut budget = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    if budget.0 != frame { *budget = (frame, 0); }
+    if budget.1.saturating_add(bytes) > 128 * 1024 * 1024 { return None; }
+    budget.1 += bytes;
+    drop(budget);
+    let before = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
+    let copying = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: open direct list; restore its tracked state immediately.
+    let read = unsafe {
+        if before != copying { owner.list.ResourceBarrier(&[crate::host::transition(texture, before, copying)]); }
+        let read = read_back(&host.device, &owner.list, texture);
+        if before != copying { owner.list.ResourceBarrier(&[crate::host::transition(texture, copying, before)]); }
+        read
+    }?;
+    owner.keep(texture);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let label: String = label.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    Some(ColorStage { buffer: read.0, footprint: read.1,
+        name: format!("color-{frame}-{id:04}-{label}-{}x{}-f{}", d.Width, d.Height, d.Format.0),
+        saved: std::sync::atomic::AtomicBool::new(false) })
+}
+
+impl ColorStage {
+    pub(crate) fn save(&self) {
+        if self.saved.swap(true, std::sync::atomic::Ordering::Relaxed) { return; }
+        let Some(folder) = folder() else { return };
+        let f = self.footprint.Footprint;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: called only after this list's GPU work completed.
+        unsafe {
+            if self.buffer.Map(0, None, Some(&mut data)).is_err() { return; }
+            let len = (u64::from(f.RowPitch) * u64::from(f.Height)).min(self.buffer.GetDesc().Width) as usize;
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len);
+            let _ = std::fs::write(folder.join(format!("{}.bin", self.name)), bytes);
+            if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, f.RowPitch as usize, bytes) {
+                save_as(&self.name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            }
+            let _ = std::fs::write(folder.join(format!("{}.txt", self.name)), format!("width={}\nheight={}\nformat={}\nrow_pitch={}\nbytes={}\n", f.Width, f.Height, f.Format.0, f.RowPitch, len));
+            self.buffer.Unmap(0, None);
+        }
+    }
+
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -144,6 +274,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    if color_on() { return color_frame(n); }
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -362,6 +493,41 @@ fn dump_on() -> bool {
 }
 
 /// Notes a title texture the frame being built renders to or writes.
+pub(crate) fn note_source(
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    bytes: &[u8], title: usize, title_len: usize,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    if !dump_on() || !crate::switch::on("VICTORY_DUMP_SOURCES") { return; }
+    let frame = crate::queue::presented() + 1;
+    if !listed(frame) { return; }
+    static SEEN: std::sync::Mutex<(u64, Vec<u64>)> = std::sync::Mutex::new((0, Vec::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.0 != frame { *seen = (frame, Vec::new()); }
+    if seen.1.len() >= 8 || seen.1.contains(&copy.serial) { return; }
+    seen.1.push(copy.serial);
+    let Some(folder) = folder() else { return };
+    let key = copy.serial as usize;
+    let stem = folder.join(format!("frame-{frame}-source-{key:#x}"));
+    if let Err(error) = std::fs::write(stem.with_extension("staging.bin"), bytes) {
+        tracing::warn!(%error, "texture staging diagnostic not saved");
+        return;
+    }
+    if title_len <= 1024 * 1024 {
+        let mut tiled = vec![0; title_len];
+        if crate::host::read_into(title as *const u8, &mut tiled) {
+            let _ = std::fs::write(stem.with_extension("title.bin"), tiled);
+        }
+    }
+    let f = footprint.Footprint;
+    let _ = std::fs::write(stem.with_extension("txt"), format!(
+        "frame={frame}\nserial={key:#x}\ntitle={title:#x}\nwidth={}\nheight={}\nformat={}\nrow_pitch={}\nbytes={}\nGPU pair: frame-{frame}-*-{key:#x}-*.gpu.bin; end-of-frame contents, check ops for later writes\n",
+        f.Width, f.Height, f.Format.0, f.RowPitch, bytes.len()));
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !targets.iter().any(|&(r, _)| r == key) { targets.push((key, copy)); }
+}
+
+/// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
         return;
@@ -441,7 +607,15 @@ fn dump_one(
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let block_rows = if matches!(f.Format.0, 70..=84 | 94..=99) { f.Height.div_ceil(4) } else { f.Height };
+        let len = (pitch * block_rows as usize).min(buffer.GetDesc().Width as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        if crate::switch::on("VICTORY_DUMP_SOURCES") && rows.len() <= 1024 * 1024
+            && let Some(folder) = folder()
+        {
+            let name = format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}.gpu.bin", d.Width, d.Height, d.Format.0);
+            let _ = std::fs::write(folder.join(name), rows);
+        }
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -461,6 +635,32 @@ fn dump_one(
                 (v.len(), v.into_iter().take(12).collect::<Vec<_>>())
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
+        }
+        // Small one-word textures in full, row by row: the water's tile masks are a few texels
+        // of R32_UINT words, 8 x 4 tile bits a word, and a picture of them shows no bits. With
+        // the frame's `ops` file (which pass binds which texture) they say which blocks the
+        // water's classification marked in the frame whose pictures are saved beside them.
+        if matches!(d.Format.0, 39..=43) && f.Width <= 64 && f.Height <= 32 {
+            let words: Vec<String> = (0..f.Height as usize)
+                .map(|y| {
+                    (0..f.Width as usize)
+                        .map(|x| {
+                            let at = y * pitch + x * 4;
+                            format!("{:08x}", u32::from_le_bytes(rows[at..at + 4].try_into().unwrap_or([0; 4])))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            tracing::info!(
+                ?resource,
+                frame,
+                width = f.Width,
+                height = f.Height,
+                format = d.Format.0,
+                "a small word texture of a dumped frame, row by row: {}",
+                words.join(" | ")
+            );
         }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
@@ -860,5 +1060,48 @@ mod tests {
         assert_eq!(super::to_rgba(89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
         // B8G8R8A8 still swaps to RGBA.
         assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
+    }
+}
+
+#[cfg(test)]
+mod color_stage_tests {
+    use super::*;
+    #[test]
+    fn a_stage_copy_keeps_red_before_the_target_is_overwritten_blue() {
+        let host = crate::host::host().expect("GPU required for pass snapshot regression");
+        let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default()
+        }) }.unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: owned 4x4 target and RTV descriptor.
+        unsafe { host.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut texture) }.unwrap();
+        let texture = texture.unwrap();
+        let rtv = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { host.device.CreateRenderTargetView(&texture, None, rtv) };
+        let list = host.new_list().unwrap();
+        // SAFETY: target remains live and in RENDER_TARGET before/after each snapshot.
+        unsafe { list.list.ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], None) };
+        let red = record_color_stage(&list, &texture, 4, "red", 0).unwrap();
+        unsafe { list.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None) };
+        let blue = record_color_stage(&list, &texture, 4, "blue", 0).unwrap();
+        list.close();
+        host.execute(&[&list]);
+        for (stage, expected) in [(&red, [255, 0, 0, 255]), (&blue, [0, 0, 255, 255])] {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: completed readback buffers, each with at least one RGBA pixel.
+            unsafe {
+                stage.buffer.Map(0, None, Some(&mut data)).unwrap();
+                assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(), 4), &expected);
+                stage.buffer.Unmap(0, None);
+            }
+        }
     }
 }

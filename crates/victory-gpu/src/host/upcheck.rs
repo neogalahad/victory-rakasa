@@ -155,7 +155,7 @@ static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
 pub(super) fn record(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
-    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    dirty: &[crate::shadow::DirtyCard],
 ) -> Option<Looks> {
     let mut noted = std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()));
     let mut all: Vec<(std::sync::Arc<Shadow>, Taken)> = Vec::new();
@@ -752,8 +752,9 @@ mod tests {
     /// what it found. Without `VICTORY_FETCH_CHECK` title memory keeps what
     /// was in between, and the next refresh of the 64 KiB sends it up.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_ALL=1 VICTORY_FETCH_CHECK=1 and a process of its own"]
     fn a_result_caught_in_between_is_put_right() {
+        assert!(super::torn::on(), "set VICTORY_FETCH_CHECK=1: this test requires readback correction");
         let Some(host) = host() else {
             return;
         };
@@ -800,6 +801,36 @@ mod tests {
         assert_eq!((wrong, undone), (0, 0), "without VICTORY_FETCH_CHECK=1 most are wrong");
     }
 
+    #[test]
+    #[ignore = "requires relay2/relay-copy1/card-all1 and a process of its own"]
+    fn disjoint_declared_ranges_share_one_gpu_compare_and_keep_their_hole() {
+        let host = host().expect("D3D12 host");
+        let _ = host.log_messages();
+        for late in [false, true] {
+        let (title, start, shadow) = title(0xabc1 + usize::from(late), false);
+        super::super::CARD_COMPARE_REQUESTS.store(0, Ordering::Relaxed);
+        super::super::CARD_PASSES[2].store(0, Ordering::Relaxed);
+        let list = host.new_list().unwrap();
+        shadow.refresh(&list, start as u64, LEN as u64);
+        for at in [4, 24] {
+            shadow.gpu_writes(&list, (start + at) as u64, 4);
+            write(host, &list, &shadow, at, &[0xa0 + at as u8; 4]);
+        }
+        title[16..20].fill(0x77);
+        list.close();
+        if late { host.execute_own(&list); } else { host.execute(&[&list]); }
+        settle_now(WHY_SYNC);
+        assert_eq!(&title[4..8], &[0xa4; 4]);
+        assert_eq!(&title[24..28], &[0xb8; 4]);
+        assert_eq!(&title[16..20], &[0x77; 4]);
+        let requests = super::super::CARD_COMPARE_REQUESTS.load(Ordering::Relaxed);
+        let passes = super::super::CARD_PASSES[2].load(Ordering::Relaxed);
+        eprintln!("late={late}: {requests} declared ranges, {passes} actual GPU compare dispatches");
+        assert_eq!((requests, passes), (2, 1));
+        assert_eq!(host.log_messages(), None);
+        }
+    }
+
     /// What nobody declared: a shader writes a piece through a view that was
     /// not known. The title writes another byte of the piece: it goes up
     /// whole, with title memory's older bytes, and the check says so.
@@ -837,12 +868,12 @@ mod tests {
     /// A shader that writes through views it picks: its buffer is found when
     /// it comes to it in turn, and what it writes from then on is landed.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_PICKED_WRITES=1 VICTORY_PICKED_MB=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_ALL=1 VICTORY_PICKED_WRITES=2 VICTORY_PICKED_MB=1 and a process of its own"]
     fn writes_through_picked_views_come_back() {
         let Some(host) = host() else {
             return;
         };
-        assert!(crate::picked::on(), "set VICTORY_PICKED_WRITES=1");
+        assert!(crate::picked::lands(), "set VICTORY_PICKED_WRITES=2: this test requires landing, not just discovery");
         let (title, start, shadow) = title(0x6666, true);
         crate::picked::shown(vec![(shadow.clone(), start as u64, (start + LEN) as u64)], true);
         let at = (37 << 16) + 512;

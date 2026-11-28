@@ -133,14 +133,26 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
+    // Reserve atomically: concurrent producers must not all pass the old
+    // BYTES < most check and collectively overshoot it. Refused work stays
+    // eligible for the ordinary list upload path.
+    if !reserve_bytes(&BYTES, staging.bytes.max(staging.read as u64), most) {
+        copy.ahead.store(LISTED, Relaxed);
+        return turned_down();
+    }
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
-    BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
     }
     Some(Taken::New(job))
+}
+
+fn reserve_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
+    bytes.fetch_update(Relaxed, Relaxed, |used| {
+        used.checked_add(size).filter(|next| *next <= most)
+    }).is_ok()
 }
 
 /// Sends a job of [`take`] on its way.
@@ -158,8 +170,7 @@ pub(crate) fn drain() -> usize {
     }
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
-    let started = std::time::Instant::now();
-    while !way.is_empty() && started.elapsed().as_millis() < 2000 {
+    while !way.is_empty() {
         way = LANDED
             .wait_timeout(way, std::time::Duration::from_millis(50))
             .unwrap_or_else(|e| e.into_inner())
@@ -176,8 +187,9 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    // A CPU timeout cannot establish ordering between copy and direct queues.
+    // Keep the resource pending until its actual fence and callbacks complete.
+    while way.iter().any(|(serial, _)| *serial == copy.serial) {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
@@ -254,7 +266,9 @@ impl Worker {
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+                // Signal/wait can fail after ExecuteCommandLists. Never publish
+                // DONE or release staging as if those GPU reads had completed.
+                crate::host::fail(format_args!("uploads ahead did not complete ({e})"));
             }
             finish(jobs);
         }
@@ -315,7 +329,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        BYTES.fetch_sub(job.staging.bytes.max(job.staging.read as u64), Relaxed);
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -362,6 +376,22 @@ pub(crate) fn fresh() -> AtomicU8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_uploads_cannot_overshoot_the_byte_budget() {
+        use super::*;
+        let bytes = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let bytes = &bytes;
+                scope.spawn(move || { reserve_bytes(bytes, 7, 32); });
+            }
+        });
+        assert_eq!(bytes.load(Relaxed), 28);
+        assert!(!reserve_bytes(&bytes, u64::MAX, 32));
+        bytes.fetch_sub(7, Relaxed);
+        assert!(reserve_bytes(&bytes, 7, 32));
+    }
+
     use super::*;
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
@@ -442,6 +472,41 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    #[test]
+    fn a_list_waits_past_one_second_for_the_copy_queue() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let host = crate::host::host().expect("D3D12 test device");
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: this test's synthetic texture memory remains mapped.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        // SAFETY: the allocation above contains whole bytes.
+        unsafe { std::ptr::write_bytes(at, 0x5a, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        // SAFETY: plain fence creation and GPU-side wait on the copy queue.
+        let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { workers().unwrap().Wait(&gate, 1) }.unwrap();
+        send(&job);
+        let returned = Arc::new(AtomicBool::new(false));
+        let observed = returned.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1250));
+            let early = observed.load(std::sync::atomic::Ordering::Acquire);
+            // SAFETY: releases the GPU wait even if the regression is present.
+            unsafe { gate.Signal(1) }.unwrap();
+            early
+        });
+        listed(&copy);
+        returned.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!release.join().unwrap(), "a CPU timeout released the texture before its copy completed");
+        assert_eq!(copy.ahead.load(Relaxed), DONE);
     }
 
     #[test]

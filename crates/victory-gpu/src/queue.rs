@@ -244,6 +244,12 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their descriptor tables' slots are free again, as
+        // in `submit_cut` (which does this after the same call, for the
+        // same reason: the lists are not detached here, so nothing else
+        // gives their fresh tables' dynamic slots back before the title
+        // resets them).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -452,6 +458,13 @@ pub(crate) fn line_on() -> bool {
 #[cfg(windows)]
 pub(crate) fn line_moved() {
     behind::wake();
+}
+
+/// Presents put in the line of submissions so far, and those that have gone
+/// ([`behind`]).
+#[cfg(windows)]
+pub(crate) fn presents() -> (u64, u64) {
+    behind::presents()
 }
 
 /// This thread does work the line waits for: it does not wait for the line.

@@ -111,6 +111,33 @@ impl<'a> Container<'a> {
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         self.parts.iter().find(|p| p.fourcc == fourcc)
     }
+
+    /// The entry name referenced by PSVRuntimeInfo3, when present. Resources
+    /// precede the string table; other names in that table are not entry points.
+    pub fn entry_function_name(&self) -> Option<&'a str> {
+        fn size(data: &mut &[u8]) -> Option<usize> {
+            let (word, rest) = data.split_first_chunk::<4>()?;
+            *data = rest;
+            Some(u32::from_le_bytes(*word) as usize)
+        }
+        let mut data = self.part(FourCC::PSV0)?.data;
+        let info_bytes = size(&mut data)?;
+        let (info, mut data) = data.split_at_checked(info_bytes)?;
+        let name_offset = u32_at(info, 48).ok()? as usize;
+        let resources = size(&mut data)?;
+        if resources != 0 {
+            let stride = size(&mut data)?;
+            if stride < 16 {
+                return None;
+            }
+            data = data.get(resources.checked_mul(stride)?..)?;
+        }
+        let table_len = size(&mut data)?;
+        let table = data.get(..table_len)?;
+        let name = std::ffi::CStr::from_bytes_until_nul(table.get(name_offset..)?).ok()?;
+        name.to_str().ok()
+    }
+
 }
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {

@@ -189,48 +189,56 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// Place a copy's long runs first, then all its scatter pairs. Count the
+/// pairs of each work chunk while classifying the runs. The callback gets
+/// the number of offset/value pairs preceding its chunk.
+fn layout<'a>(ranges: &'a [(usize, usize)], at: &mut u64, mut scatter: impl FnMut(&'a [(usize, usize)], usize)) -> Copy {
+    let mut runs = Vec::new();
+    let mut words = 0;
+    for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+        let first = words;
+        for &(a, b) in chunk {
+            let n = b - a;
+            if short(a, n) {
+                words += n / 4;
+            } else {
+                runs.push((a, *at, n));
+                *at += (n as u64).next_multiple_of(16);
+            }
+        }
+        if words > first {
+            scatter(chunk, first);
+        }
+    }
+    let pairs = (*at, words as u32);
+    *at += (words as u64 * 8).next_multiple_of(16);
+    Copy { runs, pairs }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[crate::shadow::DirtyCard]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
-    // Runs of whole words of the copy: only those are pairs. (A byte beside
-    // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
-    let mut at = 0u64;
+    let mut at = 0;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+    let mut work = Vec::new();
+    for (i, (shadow, ranges)) in dirty.iter().enumerate() {
+        let from = shadow.card_data() as usize;
+        copies.push(layout(ranges, &mut at, |chunk, first| work.push((i, from, chunk, first))));
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    let mut moves = Vec::new();
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
-        }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        let (copy, from, ranges, first) = work[i];
+        let mut to = (memory.data + copies[copy].pairs.0 as usize + first * 8) as *mut [u32; 2];
+        for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -264,7 +272,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[crate::shadow::DirtyCard],
         looked: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -325,5 +333,28 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RUNS_AT_A_TIME, layout};
+
+    #[test]
+    fn mixed_chunks_keep_each_owned_byte_at_its_recorded_offset() {
+        let mut ranges: Vec<_> = (0..RUNS_AT_A_TIME - 1).map(|i| (i * 16, i * 16 + 8)).collect();
+        let end = RUNS_AT_A_TIME * 16;
+        ranges.extend([(end, end + 260), (end + 261, end + 265), (end + 268, end + 272)]);
+        let mut chunks = Vec::new();
+        let mut at = 32;
+        let copy = layout(&ranges, &mut at, |chunk, first| chunks.push((chunk.len(), first)));
+        let first_words = 2 * (RUNS_AT_A_TIME - 1);
+        assert_eq!(chunks, [(RUNS_AT_A_TIME, 0), (2, first_words)]);
+        assert_eq!(copy.runs, [(end, 32, 260), (end + 261, 304, 4)]);
+        assert_eq!(copy.pairs, (320, first_words as u32 + 1));
+        assert_eq!(at, (320 + 8 * (first_words as u64 + 1)).next_multiple_of(16));
+        let next = layout(&[(3, 7)], &mut at, |_, _| panic!("an unaligned send has no scatter"));
+        assert_eq!(next.runs[0].1, next.pairs.0 - 16);
+        assert_eq!(next.pairs, (at, 0));
     }
 }

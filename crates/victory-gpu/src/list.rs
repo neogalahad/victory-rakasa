@@ -278,12 +278,17 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
     }
+
+    /// It was sent to the card (for `crate::host::slot_stats`).
+    pub(crate) fn sent(&mut self) {
+        self._state.slots_at(2);
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -309,6 +314,69 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Only completed lists enter IDLE. Reclaim cold peak allocator/prelude storage
+/// without changing any list that is recording or in flight.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    static AGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let secs = *AGE.get_or_init(|| std::env::var("VICTORY_LIST_POOL_IDLE_S").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(if crate::residency::limited_host_ram() { 30 } else { 120 }));
+    if secs == 0 { return; }
+    let discarded = {
+        let Ok(mut idle) = IDLE.try_lock() else { return; };
+        let n = stale_idle(idle.0.iter().map(|e| e.2), crate::host::now_ms(), secs.saturating_mul(1000));
+        let old: Vec<_> = idle.0.drain(..n).collect();
+        idle.1 -= old.iter().map(|e| e.1).sum::<u64>();
+        old
+    };
+    if !discarded.is_empty() {
+        tracing::info!(lists = discarded.len(), scratch_mib = discarded.iter().map(|e| e.1).sum::<u64>() >> 20,
+            "completed idle lists retired (allocator/prelude bytes not included in scratch count)");
+    }
+    // COM/driver teardown must not hold IDLE.
+    drop(discarded);
+}
+#[cfg(windows)]
+fn stale_idle(times: impl Iterator<Item=u64>, now: u64, age: u64) -> usize {
+    times.take_while(|&t| now.saturating_sub(t) > age).count()
+}
+#[cfg(all(test, windows))]
+#[test]
+fn idle_expiry_preserves_recent_and_future_lists() {
+    assert_eq!(stale_idle([1, 10, 30, 80].into_iter(), 100, 70), 2);
+    assert_eq!(stale_idle([100, 110].into_iter(), 100, 0), 0);
+    assert_eq!(stale_idle([1, 2, 3].into_iter(), 100, 30), 3);
+}
+
+// Keep completed lists in proportion to recent frame demand on limited-RAM hosts.
+// Inspired by Rox-box's frame-sized idle policy; in-flight lists never enter this pool.
+#[cfg(windows)]
+fn frame_idle_limit(completed: usize) -> usize {
+    if !crate::residency::limited_host_ram()
+        || std::env::var_os("VICTORY_IDLE_BY_FRAME").is_some_and(|v| v == "0") { return IDLE_MOST.0; }
+    static DEMAND: std::sync::Mutex<std::collections::VecDeque<(u64, usize)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    let frame = crate::frame::current();
+    let mut demand = DEMAND.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((last, n)) = demand.back_mut().filter(|(last, _)| *last == frame) {
+        let _ = last;
+        *n = n.saturating_add(completed);
+    } else { demand.push_back((frame, completed)); }
+    while demand.front().is_some_and(|(f, _)| frame.saturating_sub(*f) > 60) { demand.pop_front(); }
+    idle_demand_cap(demand.iter().map(|(_, n)| *n).max().unwrap_or(0))
+}
+
+#[cfg(windows)]
+fn idle_demand_cap(peak: usize) -> usize { peak.saturating_add(16).clamp(32, IDLE_MOST.0) }
+
+#[cfg(all(test, windows))]
+#[test]
+fn idle_retention_follows_peak_demand_with_bounded_slack() {
+    assert_eq!(idle_demand_cap(0), 32);
+    assert_eq!(idle_demand_cap(100), 116);
+    assert_eq!(idle_demand_cap(usize::MAX), 512);
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -324,13 +392,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -344,11 +412,26 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    // Only completed/reset lists live in IDLE. Release surplus allocator
+    // storage under physical-memory pressure, outside the cache mutex.
+    let frame_cap = frame_idle_limit(ran.len());
+    let limits = if crate::residency::pressured() { (frame_cap.min(128), 64 << 20) } else { (frame_cap, IDLE_MOST.1) };
+    let surplus = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut surplus = Vec::new();
+        while idle.0.len() > limits.0 || idle.1 > limits.1 {
+            let Some(entry) = idle.0.pop() else { break };
+            idle.1 -= entry.1;
+            surplus.push(entry);
+        }
+        surplus
+    };
+    drop(surplus);
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limits.0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -356,8 +439,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        if idle.0.len() < limits.0 && idle.1 + bytes <= limits.1 {
+            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
             idle.1 += bytes;
         }
     }
@@ -489,7 +572,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        state.slots_at(1);
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -563,8 +647,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             host.close_if_left_open();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
+            let mut state =
                 std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            state.slots_at(1);
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -885,6 +970,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            #[cfg(feature = "diagnostics")]
+            list.mark_between(crate::host::between::TITLE_BARRIER);
         }
     }
     0
@@ -899,6 +986,8 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        #[cfg(feature = "diagnostics")]
+        list.mark_between(crate::host::between::OUR_BARRIER);
     }
 }
 
@@ -1657,6 +1746,8 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.ResourceBarrier(&[barrier]) };
+            #[cfg(feature = "diagnostics")]
+            list.mark_between(crate::host::between::TITLE_BARRIER);
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2226,6 +2317,8 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        #[cfg(feature = "diagnostics")]
+        list.mark_between(crate::host::between::TITLE_BARRIER);
     }
     #[cfg(not(windows))]
     let _ = (this, count);

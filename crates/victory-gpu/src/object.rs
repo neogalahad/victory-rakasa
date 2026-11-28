@@ -71,6 +71,16 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Pins an object while its registry lock prevents deallocation. Refuse an
+/// object whose final release already started; never resurrect a zero count.
+pub(crate) fn add_ref_alive(this: This) -> bool {
+    // SAFETY: the caller keeps the object allocation alive under its registry lock.
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+        (n != 0).then(|| n.checked_add(1)).flatten()
+    }).is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
